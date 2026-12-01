@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Astro Dodge — built from one prompt</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #070312; height: 100%; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
+  #hint { position: fixed; left: 0; right: 0; bottom: 18px; text-align: center;
+    color: #cfc6ff; font: 28px 'DejaVu Sans', sans-serif; opacity: .8; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1080" height="1920"></canvas>
+<div id="hint"></div>
+<script>
+"use strict";
+/* Astro Dodge — a tiny browser game built from ONE prompt:
+   "Build me a tiny browser game: a rocket dodging asteroids,
+    collecting stars, 30 seconds on the clock."
+   One file, no libraries, deterministic: the same seed always
+   plays the same game, so ?t=<seconds> renders the exact state
+   at that time (used to film the gameplay for the video). */
+
+const W = 1080, H = 1920, GAME_LEN = 30;
+const SHIP_Y = 1640, SHIP_SPEED = 950;
+
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function freshState() {
+  const rng = mulberry32(20261201);
+  const stars = [];
+  for (let i = 0; i < 140; i++) {
+    stars.push({ x: rng() * W, y: rng() * H, r: 0.8 + rng() * 2.2,
+      tw: rng() * Math.PI * 2, sp: 12 + rng() * 40 });
+  }
+  return {
+    t: 0, rng, stars, shipX: W / 2, shields: 3, score: 0,
+    orbs: 0, combo: 0, comboUntil: 0, invulnUntil: -1, shake: 0,
+    asteroids: [], orbsList: [], parts: [],
+    nextRockAt: 0.8, nextOrbAt: 1.2, lastSecond: 0,
+    over: false, overWhy: "", flash: 0,
+  };
+}
+
+function spawnRock(s) {
+  const r = s.rng;
+  const verts = [];
+  const n = 8 + Math.floor(r() * 3);
+  for (let i = 0; i < n; i++) verts.push(0.72 + r() * 0.55);
+  s.asteroids.push({
+    x: 80 + r() * (W - 160), y: -90, r: 34 + r() * 46,
+    vy: 340 + r() * 220, vx: (r() - 0.5) * 130,
+    rot: r() * Math.PI * 2, vr: (r() - 0.5) * 2.4, verts,
+  });
+}
+
+function spawnOrb(s) {
+  const r = s.rng;
+  s.orbsList.push({ x: 90 + r() * (W - 180), y: -60, r: 26,
+    vy: 300 + r() * 60, spin: r() * Math.PI * 2 });
+}
+
+function burst(s, x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = s.rng() * Math.PI * 2, sp = 120 + s.rng() * 320;
+    s.parts.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+      life: 0.5 + s.rng() * 0.4, max: 0.9, color, r: 3 + s.rng() * 5 });
+  }
+}
+
+function autopilotTarget(s) {
+  // Safest-x planner: score candidate lanes by the rocks that will
+  // reach the ship's row soon, plus the orbs in reach. Deterministic.
+  let bestX = s.shipX, bestScore = -1e9;
+  for (let cx = 70; cx <= W - 70; cx += 60) {
+    let score = 0;
+    for (const a of s.asteroids) {
+      const tHit = (SHIP_Y - a.y) / a.vy;
+      if (tHit > 0 && tHit < 1.2) {
+        const futureX = a.x + a.vx * tHit;
+        const d = Math.abs(futureX - cx);
+        score -= Math.max(0, a.r + 130 - d) * 10;
+      }
+    }
+    for (const o of s.orbsList) {
+      const dy = SHIP_Y - o.y;
+      if (dy > 0 && dy < 900) {
+        score += Math.max(0, 300 - Math.abs(o.x - cx)) * 0.15;
+      }
+    }
+    score -= Math.abs(cx - s.shipX) * 0.2;
+    if (score > bestScore) { bestScore = score; bestX = cx; }
+  }
+  return bestX;
+}
+
+function step(s, dt, auto) {
+  if (s.over) { s.t += dt; return; }
+  s.t += dt;
+  const sec = Math.floor(s.t);
+  if (sec > s.lastSecond) { s.lastSecond = sec; s.score += 1; }
+  if (s.t >= GAME_LEN) { s.over = true; s.overWhy = "MISSION COMPLETE"; return; }
+  if (s.t >= s.nextRockAt) { spawnRock(s); s.nextRockAt = s.t + 0.65; }
+  if (s.t >= s.nextOrbAt) { spawnOrb(s); s.nextOrbAt = s.t + 1.5; }
+  if (auto) {
+    const target = autopilotTarget(s);
+    const dx = target - s.shipX;
+    const mv = SHIP_SPEED * dt;
+    s.shipX += Math.max(-mv, Math.min(mv, dx));
+    s.shipX = Math.max(70, Math.min(W - 70, s.shipX));
+  }
+  for (const a of s.asteroids) {
+    a.y += a.vy * dt; a.x += a.vx * dt; a.rot += a.vr * dt;
+    if (a.x < 40) { a.x = 40; a.vx = Math.abs(a.vx); }
+    if (a.x > W - 40) { a.x = W - 40; a.vx = -Math.abs(a.vx); }
+  }
+  s.asteroids = s.asteroids.filter(a => a.y < H + 120);
+  for (const o of s.orbsList) { o.y += o.vy * dt; o.spin += dt * 3; }
+  s.orbsList = s.orbsList.filter(o => o.y < H + 80);
+  for (const p of s.parts) {
+    p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+  }
+  s.parts = s.parts.filter(p => p.life > 0);
+  if (s.shake > 0) s.shake = Math.max(0, s.shake - dt * 40);
+  if (s.flash > 0) s.flash = Math.max(0, s.flash - dt * 3);
+  // Collisions with the ship.
+  for (const o of s.orbsList) {
+    const dx = o.x - s.shipX, dy = o.y - SHIP_Y;
+    if (dx * dx + dy * dy < 70 * 70) {
+      o.y = H + 999; s.orbs++; s.score += 10;
+      s.combo = (s.t < s.comboUntil) ? s.combo + 1 : 1;
+      s.comboUntil = s.t + 4;
+      burst(s, o.x, o.y, "#ffd94d", 14);
+    }
+  }
+  s.orbsList = s.orbsList.filter(o => o.y < H + 80);
+  if (s.t > s.invulnUntil) {
+    for (const a of s.asteroids) {
+      const dx = a.x - s.shipX, dy = a.y - SHIP_Y;
+      const rr = a.r + 46;
+      if (dx * dx + dy * dy < rr * rr) {
+        a.y = H + 999; s.shields--; s.combo = 0;
+        s.invulnUntil = s.t + 2.0; s.shake = 16; s.flash = 1;
+        burst(s, s.shipX, SHIP_Y - 40, "#ff5a4d", 22);
+        if (s.shields <= 0) { s.over = true; s.overWhy = "SHIP DOWN"; }
+        break;
+      }
+    }
+  }
+  s.asteroids = s.asteroids.filter(a => a.y < H + 120);
+}
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+function drawStar(x, y, r, rot) {
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const rr = (i % 2 === 0) ? r : r * 0.45;
+    const a = rot + (i * Math.PI) / 5 - Math.PI / 2;
+    const px = x + Math.cos(a) * rr, py = y + Math.sin(a) * rr;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+}
+
+function draw(s) {
+  ctx.save();
+  if (s.shake > 0) {
+    ctx.translate((s.rng() - 0.5) * s.shake, (s.rng() - 0.5) * s.shake);
+  }
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#0a0620"); g.addColorStop(0.55, "#120a33");
+  g.addColorStop(1, "#1c0b2e");
+  ctx.fillStyle = g; ctx.fillRect(-20, -20, W + 40, H + 40);
+  // Nebula blobs.
+  ctx.globalAlpha = 0.16; ctx.fillStyle = "#e548e0";
+  ctx.beginPath(); ctx.arc(240, 420, 260, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#3d7bff";
+  ctx.beginPath(); ctx.arc(880, 900, 300, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#ff9a3d";
+  ctx.beginPath(); ctx.arc(700, 1500, 220, 0, Math.PI * 2); ctx.fill();
+  ctx.globalAlpha = 1;
+  // Starfield, drifting down with time.
+  for (const st of s.stars) {
+    const y = (st.y + s.t * st.sp) % H;
+    ctx.globalAlpha = 0.35 + 0.65 * Math.abs(Math.sin(s.t * 2 + st.tw));
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath(); ctx.arc(st.x, y, st.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // Orbs.
+  for (const o of s.orbsList) {
+    ctx.save();
+    ctx.shadowColor = "#ffd94d"; ctx.shadowBlur = 26;
+    ctx.fillStyle = "#ffd94d";
+    drawStar(o.x, o.y, o.r, o.spin); ctx.fill();
+    ctx.shadowBlur = 0; ctx.fillStyle = "#fff6c9";
+    drawStar(o.x, o.y, o.r * 0.45, o.spin); ctx.fill();
+    ctx.restore();
+  }
+  // Asteroids.
+  for (const a of s.asteroids) {
+    ctx.save();
+    ctx.translate(a.x, a.y); ctx.rotate(a.rot);
+    ctx.fillStyle = "#6e5a49";
+    ctx.beginPath();
+    for (let i = 0; i < a.verts.length; i++) {
+      const ang = (i / a.verts.length) * Math.PI * 2;
+      const rr = a.r * a.verts[i];
+      const px = Math.cos(ang) * rr, py = Math.sin(ang) * rr;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#8a7360";
+    ctx.beginPath(); ctx.arc(-a.r * 0.25, -a.r * 0.2, a.r * 0.22, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(a.r * 0.3, a.r * 0.3, a.r * 0.16, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+  // Particles.
+  for (const p of s.parts) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // Ship (blinks while invulnerable).
+  const blink = s.t < s.invulnUntil && Math.floor(s.t * 12) % 2 === 0;
+  if (!blink) {
+    const fl = 26 + Math.sin(s.t * 42) * 12;
+    ctx.save();
+    ctx.translate(s.shipX, SHIP_Y);
+    const fg = ctx.createLinearGradient(0, 30, 0, 30 + fl + 40);
+    fg.addColorStop(0, "#ffe27a"); fg.addColorStop(0.5, "#ff8a3d");
+    fg.addColorStop(1, "rgba(255,60,40,0)");
+    ctx.fillStyle = fg;
+    ctx.beginPath(); ctx.moveTo(-16, 34); ctx.lineTo(0, 34 + fl + 40);
+    ctx.lineTo(16, 34); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#e8ecff";
+    ctx.beginPath(); ctx.moveTo(0, -58);
+    ctx.quadraticCurveTo(30, -10, 26, 34); ctx.lineTo(-26, 34);
+    ctx.quadraticCurveTo(-30, -10, 0, -58); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#ff4d6d";
+    ctx.beginPath(); ctx.moveTo(-26, 10); ctx.lineTo(-46, 40); ctx.lineTo(-26, 34); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(26, 10); ctx.lineTo(46, 40); ctx.lineTo(26, 34); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#59d6ff";
+    ctx.beginPath(); ctx.arc(0, -14, 13, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath(); ctx.arc(-4, -18, 4, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+  // HUD.
+  ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "700 46px 'DejaVu Sans', sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("SCORE " + s.score, 48, 96);
+  ctx.textAlign = "center";
+  const left = Math.max(0, Math.ceil(GAME_LEN - s.t));
+  ctx.fillText(left + "s", W / 2, 96);
+  ctx.textAlign = "right";
+  let hx = W - 48;
+  for (let i = 0; i < 3; i++) {
+    ctx.fillStyle = i < s.shields ? "#ff4d6d" : "rgba(255,255,255,0.18)";
+    ctx.beginPath(); ctx.arc(hx - 26, 78, 24, 0, Math.PI * 2); ctx.fill();
+    hx -= 78;
+  }
+  ctx.fillStyle = "#ffd94d";
+  ctx.font = "700 40px 'DejaVu Sans', sans-serif";
+  ctx.textAlign = "left";
+  if (s.combo >= 2 && s.t < s.comboUntil) {
+    ctx.fillText("COMBO x" + s.combo, 48, 156);
+  }
+  if (s.flash > 0) {
+    ctx.fillStyle = "rgba(255,60,50," + (s.flash * 0.28) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+  if (s.over) {
+    ctx.fillStyle = "rgba(5,2,16,0.72)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "700 84px 'DejaVu Sans', sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(s.overWhy, W / 2, 820);
+    ctx.fillStyle = "#ffd94d";
+    ctx.font = "700 64px 'DejaVu Sans', sans-serif";
+    ctx.fillText("SCORE " + s.score, W / 2, 940);
+    ctx.fillStyle = "#cfc6ff";
+    ctx.font = "400 44px 'DejaVu Sans', sans-serif";
+    ctx.fillText(s.orbs + " stars collected", W / 2, 1030);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "700 46px 'DejaVu Sans', sans-serif";
+    ctx.fillText("Built from ONE prompt", W / 2, 1160);
+    ctx.fillStyle = "#ff5ad0";
+    ctx.fillText("on make.fun", W / 2, 1230);
+  }
+  ctx.restore();
+}
+
+// Deterministic render: simulate from t=0 to the requested time.
+function renderAt(t) {
+  const hint = document.getElementById("hint");
+  if (hint) hint.textContent = "";
+  const s = freshState();
+  const dt = 1 / 60;
+  let guard = 0;
+  while (s.t < t - 1e-9 && !s.over && guard++ < 10000) step(s, dt, true);
+  // If t runs past the game length, settle the end screen.
+  if (t >= GAME_LEN) {
+    let g2 = 0;
+    while (!s.over && g2++ < 300) step(s, dt, true);
+  }
+  draw(s);
+  return s;
+}
+
+// Interactive play.
+let live = null, rafId = 0, lastNow = 0, keys = {};
+function liveLoop(now) {
+  const dt = Math.min(0.05, (now - lastNow) / 1000 || 0.016);
+  lastNow = now;
+  if (live && !live.over) {
+    const target = (keys.ArrowLeft ? live.shipX - 400 : 0)
+      + (keys.ArrowRight ? 400 : 0);
+    if (keys.ArrowLeft || keys.ArrowRight) {
+      live.shipX = Math.max(70, Math.min(W - 70,
+        live.shipX + (keys.ArrowLeft ? -SHIP_SPEED * dt : SHIP_SPEED * dt)));
+    }
+    step(live, dt, false);
+  }
+  if (live) draw(live);
+  rafId = requestAnimationFrame(liveLoop);
+}
+function startLive(auto) {
+  live = freshState();
+  const hint = document.getElementById("hint");
+  if (hint) hint.textContent = auto ? "" : "← → to fly — or drag";
+  lastNow = performance.now();
+  if (auto) {
+    const autoLoop = (now) => {
+      const dt = Math.min(0.05, (now - lastNow) / 1000 || 0.016);
+      lastNow = now;
+      if (live && !live.over) step(live, dt, true);
+      if (live) draw(live);
+      rafId = requestAnimationFrame(autoLoop);
+    };
+    cancelAnimationFrame(rafId);
+    rafId = requestAnimationFrame(autoLoop);
+  } else {
+    cancelAnimationFrame(rafId);
+    rafId = requestAnimationFrame(liveLoop);
+  }
+}
+
+window.addEventListener("keydown", (e) => {
+  keys[e.key] = true;
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") e.preventDefault();
+  if (!live && (e.key === "ArrowLeft" || e.key === "ArrowRight")) startLive(false);
+});
+window.addEventListener("keyup", (e) => { keys[e.key] = false; });
+let dragX = null;
+canvas.addEventListener("pointerdown", (e) => {
+  dragX = e.clientX;
+  if (!live) startLive(false);
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (dragX !== null && live && !live.over) {
+    const rect = canvas.getBoundingClientRect();
+    live.shipX = Math.max(70, Math.min(W - 70,
+      (e.clientX - rect.left) / rect.width * W));
+  }
+});
+canvas.addEventListener("pointerup", () => { dragX = null; });
+
+(function boot() {
+  const q = new URLSearchParams(location.search);
+  if (q.has("t")) {
+    document.getElementById("hint").textContent = "";
+    window.__rendered = renderAt(parseFloat(q.get("t") || "0"));
+    return;
+  }
+  if (q.get("auto") === "1") { startLive(true); return; }
+  live = freshState();
+  draw(live);
+  const hint = document.getElementById("hint");
+  if (hint) hint.textContent = "ASTRO DODGE — tap or press ← → to fly";
+})();
+</script>
+</body>
+</html>
